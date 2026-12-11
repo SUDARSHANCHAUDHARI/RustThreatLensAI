@@ -1,4 +1,13 @@
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
+
+// Compiled once instead of once per log line.
+static IP_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\b(\d{1,3}\.){3}\d{1,3}\b").expect("valid regex"));
+static USER_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?:for|user) (\w+)").expect("valid regex"));
+static METHOD_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r#""(GET|POST|PUT|DELETE|PATCH)"#).expect("valid regex"));
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct LogEvent {
@@ -53,14 +62,15 @@ fn detect_type(line: &str) -> String {
 }
 
 fn extract_ip(line: &str) -> Option<String> {
-    let re = regex::Regex::new(r"\b(\d{1,3}\.){3}\d{1,3}\b").ok()?;
-    re.find(line).map(|m| m.as_str().to_string())
+    IP_RE.find(line).map(|m| m.as_str().to_string())
 }
 
 fn extract_user(line: &str, log_type: &str) -> Option<String> {
     if log_type == "auth" {
-        let re = regex::Regex::new(r"(?:for|user) (\w+)").ok()?;
-        re.captures(line)?.get(1).map(|m| m.as_str().to_string())
+        USER_RE
+            .captures(line)?
+            .get(1)
+            .map(|m| m.as_str().to_string())
     } else {
         None
     }
@@ -77,10 +87,10 @@ fn extract_action(line: &str, log_type: &str) -> Option<String> {
                 None
             }
         }
-        "nginx" => {
-            let re = regex::Regex::new(r#""(GET|POST|PUT|DELETE|PATCH)"#).ok()?;
-            re.captures(line)?.get(1).map(|m| m.as_str().to_lowercase())
-        }
+        "nginx" => METHOD_RE
+            .captures(line)?
+            .get(1)
+            .map(|m| m.as_str().to_lowercase()),
         _ => None,
     }
 }
