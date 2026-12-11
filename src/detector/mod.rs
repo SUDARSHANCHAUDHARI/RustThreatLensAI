@@ -1,6 +1,21 @@
 use crate::parser::LogEvent;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::LazyLock;
+
+// Evidence must not repeat the secret it reports.
+static SECRET_VALUE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)(password=|api_key=|token=|secret=|authorization: bearer\s*)[^\s'"&;,]+"#,
+    )
+    .expect("valid regex")
+});
+
+fn redact_secrets(line: &str) -> String {
+    SECRET_VALUE
+        .replace_all(line, "${1}[REDACTED]")
+        .into_owned()
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Finding {
@@ -56,10 +71,12 @@ fn detect_brute_force(events: &[LogEvent], threshold: usize) -> Option<Finding> 
         }
     }
 
-    let offenders: Vec<(String, Vec<String>)> = ip_failures
+    let mut offenders: Vec<(String, Vec<String>)> = ip_failures
         .into_iter()
         .filter(|(_, lines)| lines.len() >= threshold)
         .collect();
+    // HashMap order is random; sort so output is stable across runs.
+    offenders.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
 
     if offenders.is_empty() {
         return None;
@@ -99,7 +116,7 @@ fn detect_secret_in_logs(events: &[LogEvent]) -> Option<Finding> {
                 .iter()
                 .any(|p| lower.contains(&p.to_lowercase() as &str))
         })
-        .map(|e| e.line.clone())
+        .map(|e| redact_secrets(&e.line))
         .collect();
 
     if matches.is_empty() {
@@ -124,7 +141,7 @@ fn detect_suspicious_ips(events: &[LogEvent]) -> Option<Finding> {
                 .map(|ip| suspicious.contains(&ip.as_str()))
                 .unwrap_or(false)
         })
-        .map(|e| e.line.clone())
+        .map(|e| redact_secrets(&e.line))
         .collect();
 
     if matches.is_empty() {
@@ -166,14 +183,18 @@ mod tests {
 
     #[test]
     fn detects_brute_force_above_threshold() {
-        let events: Vec<LogEvent> = (0..5).map(|_| auth_event("1.2.3.4", "failed_login")).collect();
+        let events: Vec<LogEvent> = (0..5)
+            .map(|_| auth_event("1.2.3.4", "failed_login"))
+            .collect();
         let findings = detect_with_brute_force_threshold(&events, 5);
         assert!(findings.iter().any(|f| f.rule == "BRUTE_FORCE"));
     }
 
     #[test]
     fn no_brute_force_below_threshold() {
-        let events: Vec<LogEvent> = (0..4).map(|_| auth_event("1.2.3.4", "failed_login")).collect();
+        let events: Vec<LogEvent> = (0..4)
+            .map(|_| auth_event("1.2.3.4", "failed_login"))
+            .collect();
         let findings = detect_with_brute_force_threshold(&events, 5);
         assert!(!findings.iter().any(|f| f.rule == "BRUTE_FORCE"));
     }
@@ -183,6 +204,48 @@ mod tests {
         let events = vec![secret_event("api_key=supersecret123")];
         let findings = detect(&events);
         assert!(findings.iter().any(|f| f.rule == "SECRET_IN_LOGS"));
+    }
+
+    #[test]
+    fn secret_evidence_is_redacted() {
+        let events = vec![
+            secret_event("api_key=supersecret123 user=bob"),
+            secret_event("curl -H 'Authorization: Bearer abc.def-ghi' http://x"),
+            secret_event("PASSWORD=hunter2&next=1"),
+        ];
+        let findings = detect(&events);
+        let f = findings
+            .iter()
+            .find(|f| f.rule == "SECRET_IN_LOGS")
+            .unwrap();
+        let all = f.evidence.join("\n");
+        for leaked in ["supersecret123", "abc.def-ghi", "hunter2"] {
+            assert!(!all.contains(leaked), "leaked {leaked} in {all}");
+        }
+        assert!(all.contains("api_key=[REDACTED] user=bob"));
+        assert!(all.contains("Bearer [REDACTED]'"));
+        assert!(all.contains("PASSWORD=[REDACTED]&next=1"));
+    }
+
+    #[test]
+    fn brute_force_evidence_order_is_stable() {
+        let mut events: Vec<LogEvent> = (0..6)
+            .map(|_| auth_event("9.9.9.9", "failed_login"))
+            .collect();
+        events.extend((0..5).map(|_| auth_event("1.1.1.1", "failed_login")));
+        events.extend((0..5).map(|_| auth_event("2.2.2.2", "failed_login")));
+        let f = detect(&events)
+            .into_iter()
+            .find(|f| f.rule == "BRUTE_FORCE")
+            .unwrap();
+        assert_eq!(
+            f.evidence,
+            vec![
+                "9.9.9.9: 6 failed attempts",
+                "1.1.1.1: 5 failed attempts",
+                "2.2.2.2: 5 failed attempts"
+            ]
+        );
     }
 
     #[test]
@@ -196,6 +259,25 @@ mod tests {
         }];
         let findings = detect(&events);
         assert!(findings.iter().any(|f| f.rule == "SUSPICIOUS_IP"));
+    }
+
+    #[test]
+    fn suspicious_ip_evidence_is_redacted() {
+        let events = vec![LogEvent {
+            line: "token=abc123 from 127.0.0.1".to_string(),
+            log_type: "generic".to_string(),
+            ip: Some("127.0.0.1".to_string()),
+            user: None,
+            action: None,
+        }];
+        let findings = detect(&events);
+        for f in &findings {
+            assert!(
+                f.evidence.iter().all(|e| !e.contains("abc123")),
+                "{}",
+                f.rule
+            );
+        }
     }
 
     #[test]
